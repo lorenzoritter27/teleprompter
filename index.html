@@ -87,7 +87,6 @@ input[type=range]{width:100%;accent-color:var(--red);height:32px;margin:0}
 #wd .h i,#wd .x b{color:transparent;border-bottom:2px solid #6a6a72}
 #wd .on{color:#ffb4ae}
 #cam{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:none;background:#000}
-#cam.mir{transform:scaleX(-1)}
 #scrim{position:absolute;inset:0;background:#000;opacity:0;pointer-events:none}
 #pr.rm #cam{display:block}
 #pr.rm #scrim{opacity:.5}
@@ -103,6 +102,8 @@ input[type=range]{width:100%;accent-color:var(--red);height:32px;margin:0}
 #rd{position:absolute;top:calc(max(12px,env(safe-area-inset-top)) + 60px);left:50%;transform:translateX(-50%);z-index:3;display:none;align-items:center;gap:8px;background:#000a;color:#fff;border-radius:99px;padding:6px 14px;font-weight:700;font-size:15px;pointer-events:none}
 #rd i{width:10px;height:10px;border-radius:50%;background:var(--red)}
 #rd.on{display:flex}
+#rd.pz{background:#ff3b30e6}
+#rd.pz i{background:#fff}
 #ce{position:absolute;left:16px;right:16px;top:30%;z-index:3;background:#18181cf2;border-radius:16px;padding:18px;display:none}
 #ce.on{display:block}
 #rv{position:fixed;inset:0;z-index:12;background:var(--bg);overflow-y:auto;display:none}
@@ -136,7 +137,7 @@ input[type=range]{width:100%;accent-color:var(--red);height:32px;margin:0}
       <label class="sw"><input type="checkbox" id="cd0"> Contagem 3, 2, 1 antes de rolar</label>
       <label class="sw"><input type="checkbox" id="mir"> Espelhar texto (para vidro de teleprompter)</label>
       <p class="tip" id="camtip" hidden>Para gravar vídeo com o texto na tela, abra o teleprompter pelo endereço próprio dele, instalado no celular: aqui dentro do Claude a câmera fica bloqueada.</p>
-      <p class="tip">No prompter: toque na tela para pausar ou continuar, arraste para voltar ou avançar. Com teclado ou controle Bluetooth: espaço pausa, setas ↑ ↓ mudam a velocidade, ← → voltam e avançam, Esc sai.</p>
+      <p class="tip">No prompter: toque na tela para pausar ou continuar (gravando, o toque pausa o texto e a gravação juntos), arraste para voltar ou avançar. Com teclado ou controle Bluetooth: espaço pausa, setas ↑ ↓ mudam a velocidade, ← → voltam e avançam, Esc sai.</p>
     </aside>
   </div>
 </main>
@@ -179,6 +180,7 @@ input[type=range]{width:100%;accent-color:var(--red);height:32px;margin:0}
     <header><span class="rec"></span><h1>Sua gravação</h1></header>
     <video id="rvv" controls playsinline></video>
     <p class="meta" id="rvm"></p>
+    <p id="rvw" hidden style="background:#ff3b3022;border-radius:12px;padding:12px 14px;margin:0 0 12px"></p>
     <div class="bar">
       <button id="rvs" class="pri">Salvar no celular</button>
       <button id="rvd">Baixar arquivo</button>
@@ -272,10 +274,14 @@ function tick(t){
   raf=requestAnimationFrame(tick);
 }
 function showUI(){pr.classList.remove('idle');clearTimeout(idleT);if(playing)idleT=setTimeout(()=>pr.classList.add('idle'),2500)}
-function play(){if(pos>=max)pos=0;playing=true;pb.innerHTML=IC.pause;last=performance.now();if(!raf)raf=requestAnimationFrame(tick);showUI()}
+function play(){if(pos>=max&&!isRec())pos=0;playing=true;pb.innerHTML=IC.pause;last=performance.now();if(!raf)raf=requestAnimationFrame(tick);showUI()}
 function pause(){playing=false;pb.innerHTML=IC.play;showUI()}
 function stopCount(){cdTok++;counting=false;cdv.style.display='none'}
-function toggle(){if(counting){if(recMode)return;stopCount();play();return}playing?pause():play()}
+function toggle(){
+  if(counting){if(recMode)return;stopCount();play();return}
+  if(isRec()){rec.state==='recording'?recPause():recResume();return}
+  playing?pause():play();
+}
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 async function countdown(){
   if(!S.cfg.cd)return true;
@@ -313,8 +319,10 @@ async function startCam(){
   try{
     stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:1920},height:{ideal:1080},frameRate:{ideal:30}},audio:{echoCancellation:true,noiseSuppression:true}});
     if(!pr.classList.contains('on')){stopCam();return}
-    cam.srcObject=stream;cam.classList.toggle('mir',facing==='user');
+    cam.srcObject=stream;
     try{await cam.play()}catch(e){}
+    const at=stream.getAudioTracks()[0];
+    if(!at||at.readyState!=='live')camErr('A câmera abriu, mas o microfone não. Assim o vídeo sairia sem som: libere o microfone para este site e toque em Tentar de novo.');
     showUI();
   }catch(e){
     camErr(e&&e.name==='NotAllowedError'
@@ -323,11 +331,43 @@ async function startCam(){
   }
 }
 function stopCam(){if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;cam.srcObject=null}
+const ua=navigator.userAgent;
+const apple=/iPhone|iPad|iPod/.test(ua)||(/Macintosh/.test(ua)&&navigator.maxTouchPoints>1)||(/Safari/.test(ua)&&!/Chrome|Chromium|Android|Edg|Firefox/.test(ua));
 function pickType(){
-  const T=['video/mp4;codecs=avc1.42E01E,mp4a.40.2','video/mp4','video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm'];
+  /* MP4 só com áudio AAC explícito: um "video/mp4" genérico no Android pode sair com áudio Opus, que a galeria toca mudo */
+  const aac=['video/mp4;codecs=avc1.42E01E,mp4a.40.2','video/mp4;codecs=avc1,mp4a.40.2','video/mp4;codecs=h264,aac'];
+  const T=apple?[...aac,'video/mp4']:[...aac,'video/webm;codecs=vp8,opus','video/webm;codecs=vp9,opus','video/webm'];
   return T.find(t=>{try{return MediaRecorder.isTypeSupported(t)}catch(e){return false}})||'';
 }
-function recClock(){rd.querySelector('span').textContent='REC '+clock((Date.now()-recT0)/1000)}
+function codecLabel(t){t=t||'';return /mp4a|aac/i.test(t)||(apple&&/mp4/.test(t))?'MP4 (áudio AAC)':/opus/i.test(t)?'WebM (áudio Opus)':/mp4/.test(t)?'MP4':'WebM'}
+let pausedAt=0,pausedMs=0;
+const recPaused=()=>!!(rec&&rec.state==='paused');
+const recElapsed=()=>(Date.now()-recT0-pausedMs-(pausedAt?Date.now()-pausedAt:0))/1000;
+function recClock(){rd.querySelector('span').textContent=(recPaused()?'PAUSADO ':'REC ')+clock(recElapsed())}
+function recPause(){
+  if(rec&&rec.state==='recording'&&typeof rec.pause==='function'){try{rec.pause();pausedAt=Date.now();rd.classList.add('pz')}catch(e){}}
+  pause();recClock();
+}
+function recResume(){
+  if(recPaused()){try{rec.resume();pausedMs+=Date.now()-pausedAt;pausedAt=0;rd.classList.remove('pz')}catch(e){}}
+  play();recClock();
+}
+async function checkSound(blob){
+  const out=$('#rvw');out.hidden=true;
+  if(blob.size>120*1048576)return;
+  try{
+    const AC=window.AudioContext||window.webkitAudioContext,ac=new AC();
+    const ab=await ac.decodeAudioData(await blob.arrayBuffer());
+    let m=0;for(let c=0;c<ab.numberOfChannels;c++){const d=ab.getChannelData(c);for(let i=0;i<d.length;i+=64)m=Math.max(m,Math.abs(d[i]))}
+    try{ac.close()}catch(e){}
+    if(blob!==take)return;
+    $('#rvm').textContent+=m>.01?' · som ok':'';
+    if(m<=.01){out.textContent='Atenção: não detectei som neste vídeo. Confira se o microfone foi liberado para este site e se nenhum outro app está usando o microfone.';out.hidden=false}
+  }catch(e){
+    if(blob!==take)return;
+    out.textContent='Atenção: não encontrei faixa de áudio neste vídeo. Confira se o microfone foi liberado para este site.';out.hidden=false;
+  }
+}
 async function recStart(){
   if(!stream||isRec()||counting)return;
   pos=0;draw();pause();
@@ -335,7 +375,8 @@ async function recStart(){
   if(!stream||!pr.classList.contains('on'))return;
   chunks=[];
   const type=pickType();
-  try{rec=new MediaRecorder(stream,type?{mimeType:type,videoBitsPerSecond:8000000}:{})}
+  pausedAt=0;pausedMs=0;rd.classList.remove('pz');
+  try{rec=new MediaRecorder(stream,type?{mimeType:type,videoBitsPerSecond:8000000,audioBitsPerSecond:128000}:{})}
   catch(e){try{rec=new MediaRecorder(stream)}catch(e2){camErr('Este navegador não consegue gravar vídeo. Tente pelo Chrome (Android) ou Safari (iPhone).');return}}
   rec.ondataavailable=e=>{if(e.data&&e.data.size)chunks.push(e.data)};
   rec.onstop=recDone;
@@ -346,15 +387,17 @@ async function recStart(){
 }
 function recStop(){if(isRec())rec.stop();pause()}
 function recDone(){
-  clearInterval(recIv);rb.classList.remove('on');rd.classList.remove('on');$('#flip').disabled=false;
-  const secs=(Date.now()-recT0)/1000;
+  clearInterval(recIv);
+  const secs=recElapsed();pausedAt=0;pausedMs=0;
+  rb.classList.remove('on');rd.classList.remove('on','pz');$('#flip').disabled=false;
   const type=(rec&&rec.mimeType)||(chunks[0]&&chunks[0].type)||'video/webm';
   take=new Blob(chunks,{type:type.split(';')[0]});chunks=[];
   if(takeUrl)URL.revokeObjectURL(takeUrl);
   takeUrl=URL.createObjectURL(take);
   rvv.src=takeUrl;
-  $('#rvm').textContent=`${clock(secs)} de vídeo · ${(take.size/1048576).toFixed(1).replace('.',',')} MB · ${take.type.includes('mp4')?'MP4':'WebM'}`;
+  $('#rvm').textContent=`${clock(secs)} de vídeo · ${(take.size/1048576).toFixed(1).replace('.',',')} MB · ${codecLabel(type)}`;
   rv.classList.add('on');rv.scrollTop=0;
+  checkSound(take);
 }
 function takeName(){
   const d=new Date(),p=n=>String(n).padStart(2,'0');
