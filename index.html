@@ -89,6 +89,7 @@ input[type=range]{width:100%;accent-color:var(--red);height:32px;margin:0}
 #cam{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:none;background:#000}
 #scrim{position:absolute;inset:0;background:#000;opacity:0;pointer-events:none}
 #pr.rm #cam{display:block}
+#cam.mir{transform:scaleX(-1)}
 #pr.rm #scrim{opacity:.5}
 #pr.rm #tx{text-shadow:0 2px 8px #000,0 0 2px #000}
 .ro,#rb{display:none}
@@ -136,6 +137,7 @@ input[type=range]{width:100%;accent-color:var(--red);height:32px;margin:0}
       <label class="sw"><input type="checkbox" id="gl"> Linha guia de leitura</label>
       <label class="sw"><input type="checkbox" id="cd0"> Contagem 3, 2, 1 antes de rolar</label>
       <label class="sw"><input type="checkbox" id="mir"> Espelhar texto (para vidro de teleprompter)</label>
+      <label class="sw" id="vfl" hidden><input type="checkbox" id="vf"> Inverter a imagem da câmera frontal (na tela e no vídeo salvo)</label>
       <p class="tip" id="camtip" hidden>Para gravar vídeo com o texto na tela, abra o teleprompter pelo endereço próprio dele, instalado no celular: aqui dentro do Claude a câmera fica bloqueada.</p>
       <p class="tip">No prompter: toque na tela para pausar ou continuar (gravando, o toque pausa o texto e a gravação juntos), arraste para voltar ou avançar. Com teclado ou controle Bluetooth: espaço pausa, setas ↑ ↓ mudam a velocidade, ← → voltam e avançam, Esc sai.</p>
     </aside>
@@ -225,7 +227,7 @@ O segundo é o áudio. As pessoas perdoam uma imagem ruim, mas não perdoam um s
 E o terceiro… é tentar decorar tudo de uma vez. Divida o texto em blocos curtos e grave um de cada vez.
 
 Se esse vídeo te ajudou, deixa o seu like e me conta nos comentários qual desses erros você já cometeu.`;
-const DEF={spd:5,fs:44,mg:8,mir:false,cd:true,gl:true};
+const DEF={spd:5,fs:44,mg:8,mir:false,cd:true,gl:true,vf:true};
 const IC={play:'<svg viewBox="0 0 24 24"><path d="M8 5l11 7-11 7z" style="fill:#fff"/></svg>',pause:'<svg viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></svg>'};
 let S,lastSel=null;
 
@@ -240,7 +242,7 @@ function meta(){
   const n=(ta.value.replace(/\[[^\]]*\]/g,'').match(/[\p{L}\p{N}]+/gu)||[]).length,m=n/140;
   $('#meta').textContent=`${n} palavras · cerca de ${m<1?Math.max(n?1:0,Math.round(m*60))+' s':num(Math.round(m*10)/10)+' min'} falando em ritmo normal`;
 }
-function cfgIn(){for(const k of['spd','fs','mg'])$('#'+k).value=S.cfg[k];$('#gl').checked=S.cfg.gl;$('#cd0').checked=S.cfg.cd;$('#mir').checked=S.cfg.mir;labels()}
+function cfgIn(){for(const k of['spd','fs','mg'])$('#'+k).value=S.cfg[k];$('#gl').checked=S.cfg.gl;$('#cd0').checked=S.cfg.cd;$('#mir').checked=S.cfg.mir;$('#vf').checked=S.cfg.vf!==false;labels()}
 function labels(){$('#spdv').textContent=num(S.cfg.spd);$('#fsv').textContent=S.cfg.fs+' px';$('#mgv').textContent=S.cfg.mg+'%';sv.textContent=num(S.cfg.spd);$('#mi').setAttribute('aria-pressed',S.cfg.mir)}
 function setCfg(k,v){S.cfg[k]=v;save();cfgIn();if(pr.classList.contains('on'))layout(true)}
 
@@ -320,6 +322,7 @@ async function startCam(){
     stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:1920},height:{ideal:1080},frameRate:{ideal:30}},audio:{echoCancellation:true,noiseSuppression:true}});
     if(!pr.classList.contains('on')){stopCam();return}
     cam.srcObject=stream;
+    cam.classList.toggle('mir',flipOn());
     try{await cam.play()}catch(e){}
     const at=stream.getAudioTracks()[0];
     if(!at||at.readyState!=='live')camErr('A câmera abriu, mas o microfone não. Assim o vídeo sairia sem som: libere o microfone para este site e toque em Tentar de novo.');
@@ -330,7 +333,28 @@ async function startCam(){
       :'Não consegui abrir a câmera ('+(e&&e.name||'erro')+'). Feche outros apps que estejam usando a câmera e tente de novo.');
   }
 }
-function stopCam(){if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;cam.srcObject=null}
+/* câmera frontal invertida: a prévia vira por CSS e o arquivo gravado passa por um canvas espelhado */
+const flipOn=()=>S.cfg.vf!==false&&facing==='user';
+let mirTok=0,mirTrack=null;
+function mirrorStream(){
+  const c=document.createElement('canvas');
+  if(!c.captureStream||!cam.videoWidth)return null;
+  const x=c.getContext('2d'),tok=++mirTok;
+  c.width=cam.videoWidth;c.height=cam.videoHeight;
+  const paint=()=>{
+    if(tok!==mirTok)return;
+    const w=cam.videoWidth,h=cam.videoHeight;
+    if(w&&h){if(c.width!==w||c.height!==h){c.width=w;c.height=h}x.setTransform(-1,0,0,1,w,0);x.drawImage(cam,0,0,w,h)}
+    cam.requestVideoFrameCallback?cam.requestVideoFrameCallback(paint):requestAnimationFrame(paint);
+  };
+  paint();
+  const s=c.captureStream(30);
+  mirTrack=s.getVideoTracks()[0];
+  stream.getAudioTracks().forEach(t=>s.addTrack(t));
+  return s;
+}
+function stopMirror(){mirTok++;if(mirTrack){try{mirTrack.stop()}catch(e){}mirTrack=null}}
+function stopCam(){stopMirror();if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;cam.srcObject=null}
 const ua=navigator.userAgent;
 const apple=/iPhone|iPad|iPod/.test(ua)||(/Macintosh/.test(ua)&&navigator.maxTouchPoints>1)||(/Safari/.test(ua)&&!/Chrome|Chromium|Android|Edg|Firefox/.test(ua));
 function pickType(){
@@ -376,8 +400,10 @@ async function recStart(){
   chunks=[];
   const type=pickType();
   pausedAt=0;pausedMs=0;rd.classList.remove('pz');
-  try{rec=new MediaRecorder(stream,type?{mimeType:type,videoBitsPerSecond:8000000,audioBitsPerSecond:128000}:{})}
-  catch(e){try{rec=new MediaRecorder(stream)}catch(e2){camErr('Este navegador não consegue gravar vídeo. Tente pelo Chrome (Android) ou Safari (iPhone).');return}}
+  stopMirror();
+  let src=stream;if(flipOn()){try{src=mirrorStream()||stream}catch(e){src=stream}}
+  try{rec=new MediaRecorder(src,type?{mimeType:type,videoBitsPerSecond:8000000,audioBitsPerSecond:128000}:{})}
+  catch(e){try{rec=new MediaRecorder(src)}catch(e2){camErr('Este navegador não consegue gravar vídeo. Tente pelo Chrome (Android) ou Safari (iPhone).');return}}
   rec.ondataavailable=e=>{if(e.data&&e.data.size)chunks.push(e.data)};
   rec.onstop=recDone;
   rec.start(1000);
@@ -387,7 +413,7 @@ async function recStart(){
 }
 function recStop(){if(isRec())rec.stop();pause()}
 function recDone(){
-  clearInterval(recIv);
+  clearInterval(recIv);stopMirror();
   const secs=recElapsed();pausedAt=0;pausedMs=0;
   rb.classList.remove('on');rd.classList.remove('on','pz');$('#flip').disabled=false;
   const type=(rec&&rec.mimeType)||(chunks[0]&&chunks[0].type)||'video/webm';
@@ -418,7 +444,7 @@ $('#rvx').onclick=()=>{rvv.pause();rv.classList.remove('on');closeP()};
 rb.onclick=()=>{isRec()?recStop():recStart()};
 $('#flip').onclick=()=>{if(isRec())return;facing=facing==='user'?'environment':'user';startCam()};
 $('#cer').onclick=startCam;
-$('#recB').hidden=!canCam;$('#camtip').hidden=canCam;
+$('#recB').hidden=!canCam;$('#vfl').hidden=!canCam;$('#camtip').hidden=canCam;
 $('#recB').onclick=()=>openP(ta.value,true);
 
 const ro=new ResizeObserver(()=>{if(pr.classList.contains('on'))layout(true)});
@@ -505,6 +531,7 @@ for(const k of['spd','fs','mg'])$('#'+k).addEventListener('input',e=>setCfg(k,+e
 $('#gl').onchange=e=>setCfg('gl',e.target.checked);
 $('#cd0').onchange=e=>setCfg('cd',e.target.checked);
 $('#mir').onchange=e=>setCfg('mir',e.target.checked);
+$('#vf').onchange=e=>{setCfg('vf',e.target.checked);cam.classList.toggle('mir',flipOn())};
 $('#goB').onclick=()=>openP(ta.value);
 $('#dzb').onclick=openDz;
 
