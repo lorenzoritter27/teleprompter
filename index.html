@@ -401,8 +401,11 @@ async function recStart(){
   const type=pickType();
   pausedAt=0;pausedMs=0;rd.classList.remove('pz');
   stopMirror();
-  let src=stream;if(flipOn()){try{src=mirrorStream()||stream}catch(e){src=stream}}
-  try{rec=new MediaRecorder(src,type?{mimeType:type,videoBitsPerSecond:8000000,audioBitsPerSecond:128000}:{})}
+  /* MP4: grava direto da câmera (fluido como o app nativo) e inverte depois só pela matriz de exibição do arquivo.
+     Outros formatos não têm essa matriz, então passam pelo canvas espelhado. */
+  recFlip=flipOn()&&/mp4/.test(type);
+  let src=stream;if(flipOn()&&!recFlip){try{src=mirrorStream()||stream}catch(e){src=stream}}
+  try{rec=new MediaRecorder(src,type?{mimeType:type,videoBitsPerSecond:12000000,audioBitsPerSecond:128000}:{})}
   catch(e){try{rec=new MediaRecorder(src)}catch(e2){camErr('Este navegador não consegue gravar vídeo. Tente pelo Chrome (Android) ou Safari (iPhone).');return}}
   rec.ondataavailable=e=>{if(e.data&&e.data.size)chunks.push(e.data)};
   rec.onstop=recDone;
@@ -412,12 +415,31 @@ async function recStart(){
   play();
 }
 function recStop(){if(isRec())rec.stop();pause()}
-function recDone(){
+/* espelha um MP4 sem recodificar: inverte a matriz de exibição (tkhd) da faixa de vídeo */
+async function mirrorMp4(blob){
+  const buf=new Uint8Array(await blob.arrayBuffer()),dv=new DataView(buf.buffer);
+  const tag=p=>String.fromCharCode(buf[p],buf[p+1],buf[p+2],buf[p+3]);
+  const boxes=(o,e,cb)=>{while(o+8<=e){let sz=dv.getUint32(o),h=8;const t=tag(o+4);
+    if(sz===1){sz=Number(dv.getBigUint64(o+8));h=16}else if(sz===0)sz=e-o;
+    if(sz<h||o+sz>e)return;if(cb(t,o+h,o+sz)===false)return;o+=sz}};
+  let n=0;
+  boxes(0,buf.length,(t,p,e)=>{if(t!=='moov')return;
+    boxes(p,e,(t,p,e)=>{if(t!=='trak')return;let tk=-1,vide=false;
+      boxes(p,e,(t,p,e)=>{if(t==='tkhd')tk=p;if(t==='mdia')boxes(p,e,(t,p)=>{if(t==='hdlr'&&tag(p+8)==='vide')vide=true})});
+      if(tk<0||!vide)return;
+      const m=tk+(buf[tk]===1?52:40),W=dv.getUint32(m+36);
+      dv.setInt32(m,-dv.getInt32(m));dv.setInt32(m+12,-dv.getInt32(m+12));dv.setInt32(m+24,W-dv.getInt32(m+24));n++});
+    return false});
+  return n?new Blob([buf],{type:blob.type}):blob;
+}
+let recFlip=false;
+async function recDone(){
   clearInterval(recIv);stopMirror();
   const secs=recElapsed();pausedAt=0;pausedMs=0;
   rb.classList.remove('on');rd.classList.remove('on','pz');$('#flip').disabled=false;
   const type=(rec&&rec.mimeType)||(chunks[0]&&chunks[0].type)||'video/webm';
   take=new Blob(chunks,{type:type.split(';')[0]});chunks=[];
+  if(recFlip&&/mp4/.test(take.type)){try{take=await mirrorMp4(take)}catch(e){}}
   if(takeUrl)URL.revokeObjectURL(takeUrl);
   takeUrl=URL.createObjectURL(take);
   rvv.src=takeUrl;
