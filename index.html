@@ -319,7 +319,11 @@ function camErr(msg){$('#cem').textContent=msg;ce.classList.add('on')}
 async function startCam(){
   stopCam();ce.classList.remove('on');
   try{
-    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:1920},height:{ideal:1080},frameRate:{ideal:30}},audio:{echoCancellation:true,noiseSuppression:true}});
+    /* pede 30 fps fixos (como o app Câmera); se a câmera recusar, aceita o que ela oferecer perto de 30 */
+    const au={echoCancellation:true,noiseSuppression:true},vc=fr=>({facingMode:facing,width:{ideal:1920},height:{ideal:1080},frameRate:fr});
+    try{stream=await navigator.mediaDevices.getUserMedia({video:vc({ideal:30,min:30}),audio:au})}
+    catch(e){if(!/Overconstrained|ConstraintNotSatisfied/.test(e&&e.name||''))throw e;
+      stream=await navigator.mediaDevices.getUserMedia({video:vc({ideal:30}),audio:au})}
     if(!pr.classList.contains('on')){stopCam();return}
     cam.srcObject=stream;
     cam.classList.toggle('mir',flipOn());
@@ -510,7 +514,10 @@ async function remuxMp4(blob,flip){
   const parts=[ftyp,r.moov,mh];let a=null;
   for(const c of all){if(a&&a.e===c.off)a.e+=c.size;else{if(a)parts.push(blob.slice(a.s,a.e));a={s:c.off,e:c.off+c.size}}}
   if(a)parts.push(blob.slice(a.s,a.e));
-  return new Blob(parts,{type:'video/mp4'});
+  const out=new Blob(parts,{type:'video/mp4'}),V=list.find(T=>T.type==='vide');
+  if(V&&V.samples.length>5){const d=V.samples.map(s=>s.dur/V.ts),tot=d.reduce((a,x)=>a+x,0),med=[...d].sort((a,b)=>a-b)[d.length>>1];
+    out.vstats={fps:d.length/tot,irr:d.filter(x=>x>med*1.5).length/d.length}}
+  return out;
 }
 /* espelha um MP4 sem recodificar: inverte a matriz de exibição (tkhd) da faixa de vídeo */
 async function mirrorMp4(blob){
@@ -543,7 +550,8 @@ async function recDone(){
   if(takeUrl)URL.revokeObjectURL(takeUrl);
   takeUrl=URL.createObjectURL(take);
   rvv.src=takeUrl;
-  $('#rvm').textContent=`${clock(secs)} de vídeo · ${(take.size/1048576).toFixed(1).replace('.',',')} MB · ${codecLabel(type)}`;
+  const vs=take.vstats,fpsTxt=vs?` · ${vs.fps.toFixed(1).replace('.',',')} fps${vs.irr>.05?' (ritmo irregular)':''}`:'';
+  $('#rvm').textContent=`${clock(secs)} de vídeo · ${(take.size/1048576).toFixed(1).replace('.',',')} MB · ${codecLabel(type)}${fpsTxt}`;
   rv.classList.add('on');rv.scrollTop=0;
   checkSound(take);
 }
