@@ -415,6 +415,103 @@ async function recStart(){
   play();
 }
 function recStop(){if(isRec())rec.stop();pause()}
+/* converte o MP4 fragmentado do MediaRecorder num MP4 comum (índice completo no início), sem recodificar */
+async function remuxMp4(blob,flip){
+  const N=blob.size,rd=async(o,n)=>new DataView(await blob.slice(o,Math.min(N,o+n)).arrayBuffer());
+  const str=(d,p)=>String.fromCharCode(d.getUint8(p),d.getUint8(p+1),d.getUint8(p+2),d.getUint8(p+3));
+  const kids=(d,s,e,cb)=>{let o=s;while(o+8<=e){let sz=d.getUint32(o),hs=8;const t=str(d,o+4);
+    if(sz===1){sz=Number(d.getBigUint64(o+8));hs=16}else if(sz===0)sz=e-o;
+    if(sz<hs||o+sz>e)return;cb(t,o+hs,o+sz,o);o+=sz}};
+  const top=[];
+  for(let o=0;o+8<=N;){const h=await rd(o,16);let sz=h.getUint32(0),hs=8;const t=str(h,4);
+    if(sz===1){sz=Number(h.getBigUint64(8));hs=16}else if(sz===0)sz=N-o;
+    if(sz<hs)break;top.push({t,o,sz:Math.min(sz,N-o),hs});o+=sz}
+  const mb=top.find(b=>b.t==='moov');if(!mb||!top.some(b=>b.t==='moof'))return null;
+  const mv=await rd(mb.o,mb.sz),cp=(d,s,e)=>new Uint8Array(d.buffer.slice(d.byteOffset+s,d.byteOffset+e));
+  const tracks={},trk=id=>tracks[id]||(tracks[id]={id,samples:[],chunks:[]});
+  kids(mv,mb.hs,mb.sz,(t,p,e)=>{
+    if(t==='trak'){let T=null;const k={};
+      kids(mv,p,e,(t,p,e,s)=>{
+        if(t==='tkhd'){const v=mv.getUint8(p);T=trk(mv.getUint32(p+(v?20:12)));const m=p+(v?52:40);
+          T.matrix=[];for(let i=0;i<9;i++)T.matrix.push(mv.getInt32(m+i*4));T.w=mv.getUint32(m+36);T.h=mv.getUint32(m+40)}
+        if(t==='mdia')kids(mv,p,e,(t,p,e,s)=>{
+          if(t==='mdhd'){const v=mv.getUint8(p);k.ts=mv.getUint32(p+(v?20:12));k.lang=mv.getUint16(p+(v?32:20))}
+          if(t==='hdlr'){k.type=str(mv,p+8);k.hdlr=cp(mv,s,e)}
+          if(t==='minf')kids(mv,p,e,(t,p,e,s)=>{
+            if(/^(vmhd|smhd|nmhd|sthd)$/.test(t))k.mhd=cp(mv,s,e);
+            if(t==='dinf')k.dinf=cp(mv,s,e);
+            if(t==='stbl')kids(mv,p,e,(t,p,e,s)=>{if(t==='stsd')k.stsd=cp(mv,s,e)})})})});
+      if(T)Object.assign(T,k)}
+    if(t==='mvex')kids(mv,p,e,(t,p)=>{if(t==='trex')trk(mv.getUint32(p+4)).trex={dur:mv.getUint32(p+12),size:mv.getUint32(p+16),flags:mv.getUint32(p+20)}})});
+  for(const b of top){if(b.t!=='moof')continue;
+    const mf=await rd(b.o,b.sz);
+    kids(mf,b.hs,b.sz,(t,p,e)=>{if(t!=='traf')return;
+      let T=null,base=b.o,dd=0,ds=0,df=0,ptr=null;
+      kids(mf,p,e,(t,p)=>{
+        if(t==='tfhd'){const f=mf.getUint32(p)&0xffffff;T=tracks[mf.getUint32(p+4)];if(!T)return;
+          const x=T.trex||{dur:0,size:0,flags:0};dd=x.dur;ds=x.size;df=x.flags;let q=p+8;
+          if(f&1){base=Number(mf.getBigUint64(q));q+=8}if(f&2)q+=4;
+          if(f&8){dd=mf.getUint32(q);q+=4}if(f&0x10){ds=mf.getUint32(q);q+=4}if(f&0x20){df=mf.getUint32(q);q+=4}}
+        if(t==='tfdt'&&T){const v=mf.getUint8(p),tf=v?Number(mf.getBigUint64(p+4)):mf.getUint32(p+4);
+          if(T.start==null){T.start=T.t=tf}
+          else if(tf!==T.t&&T.samples.length){const L=T.samples[T.samples.length-1],nd=L.dur+tf-T.t;if(nd>0){L.dur=nd;T.t=tf}}}
+        if(t==='trun'&&T){const v=mf.getUint8(p),f=mf.getUint32(p)&0xffffff,n=mf.getUint32(p+4);let q=p+8;
+          let off=ptr==null?base:ptr;if(f&1){off=base+mf.getInt32(q);q+=4}
+          let ff=null;if(f&4){ff=mf.getUint32(q);q+=4}
+          if(T.start==null)T.start=T.t=0;
+          let cur=off;
+          for(let i=0;i<n;i++){let d=dd,s=ds,fl=i===0&&ff!=null?ff:df,c=0;
+            if(f&0x100){d=mf.getUint32(q);q+=4}if(f&0x200){s=mf.getUint32(q);q+=4}
+            if(f&0x400){fl=mf.getUint32(q);q+=4}if(f&0x800){c=v?mf.getInt32(q):mf.getUint32(q);q+=4}
+            T.samples.push({dur:d,size:s,sync:!(fl&0x10000),cto:c});cur+=s;T.t+=d}
+          if(n)T.chunks.push({off,size:cur-off,n});ptr=cur}})})}
+  const list=Object.values(tracks).filter(T=>T.samples.length&&T.stsd&&T.ts&&T.hdlr&&T.dinf);
+  if(!list.length)return null;
+  const all=[];for(const T of list)for(const c of T.chunks){if(c.off<0||c.off+c.size>N)return null;all.push(c)}
+  all.sort((a,b)=>a.off-b.off);
+  let mdatLen=0;for(const c of all){c.rel=mdatLen;mdatLen+=c.size}
+
+  const te=new TextEncoder();
+  const cat=a=>{let n=0;for(const x of a)n+=x.length;const o=new Uint8Array(n);let i=0;for(const x of a){o.set(x,i);i+=x.length}return o};
+  const U=arr=>{const a=new Uint8Array(arr.length*4),d=new DataView(a.buffer);arr.forEach((x,i)=>d.setUint32(i*4,x>>>0));return a};
+  const box=(t,...p)=>{const b=cat(p);return cat([U([b.length+8]),te.encode(t),b])};
+  const fbox=(t,v,f,...p)=>box(t,U([(v<<24|f)>>>0]),...p);
+  const MS=1000,starts=list.map(T=>T.start/T.ts),t0=Math.min(...starts);
+  for(const T of list){T.mdur=T.samples.reduce((a,s)=>a+s.dur,0);T.off=Math.round((T.start/T.ts-t0)*MS);T.vdur=Math.round(T.mdur/T.ts*MS)}
+  const movDur=Math.max(...list.map(T=>T.off+T.vdur));
+  const runs=(arr,key)=>{const r=[];for(const x of arr){const v=key(x);if(r.length&&r[r.length-1][1]===v)r[r.length-1][0]++;else r.push([1,v])}return r};
+  const ftyp=box('ftyp',te.encode('isom'),U([512]),te.encode('isomiso2avc1mp41'));
+  const build=dataStart=>{
+    const big=dataStart+mdatLen>0xffffffff;
+    const traks=list.map(T=>{
+      const vide=T.type==='vide',m=T.matrix&&T.matrix.length===9?T.matrix.slice():[65536,0,0,0,65536,0,0,0,1<<30];
+      if(flip&&vide){m[0]=-m[0];m[3]=-m[3];m[6]=T.w-m[6]}
+      const tkhd=fbox('tkhd',0,3,U([0,0,T.id,0,T.off+T.vdur,0,0,0,T.type==='soun'?0x01000000:0,...m,vide?T.w:0,vide?T.h:0]));
+      const cto0=T.samples[0].cto;
+      const ed=[];if(T.off>0)ed.push(T.off,0xffffffff,0x10000);ed.push(T.vdur,cto0,0x10000);
+      const edts=box('edts',fbox('elst',0,0,U([ed.length/3,...ed])));
+      const mdhd=fbox('mdhd',0,0,U([0,0,T.ts,T.mdur,((T.lang||0x55c4)<<16)>>>0]));
+      const st=runs(T.samples,s=>s.dur);
+      const parts=[T.stsd,fbox('stts',0,0,U([st.length,...st.flat()]))];
+      if(T.samples.some(s=>s.cto)){const neg=T.samples.some(s=>s.cto<0),ct=runs(T.samples,s=>s.cto);parts.push(fbox('ctts',neg?1:0,0,U([ct.length,...ct.flat()])))}
+      if(T.samples.some(s=>!s.sync)){const ss=[];T.samples.forEach((s,i)=>{if(s.sync)ss.push(i+1)});parts.push(fbox('stss',0,0,U([ss.length,...ss])))}
+      const sc=[];T.chunks.forEach((c,i)=>{if(!sc.length||sc[sc.length-1][1]!==c.n)sc.push([i+1,c.n,1])});
+      parts.push(fbox('stsc',0,0,U([sc.length,...sc.flat()])));
+      parts.push(fbox('stsz',0,0,U([0,T.samples.length,...T.samples.map(s=>s.size)])));
+      if(big){const a=new Uint8Array(T.chunks.length*8),d=new DataView(a.buffer);T.chunks.forEach((c,i)=>d.setBigUint64(i*8,BigInt(dataStart+c.rel)));parts.push(fbox('co64',0,0,U([T.chunks.length]),a))}
+      else parts.push(fbox('stco',0,0,U([T.chunks.length,...T.chunks.map(c=>dataStart+c.rel)])));
+      return box('trak',tkhd,edts,box('mdia',mdhd,T.hdlr,box('minf',T.mhd||new Uint8Array(0),T.dinf,box('stbl',...parts))))});
+    const mvhd=fbox('mvhd',0,0,U([0,0,MS,movDur,0x10000,0x01000000,0,0,65536,0,0,0,65536,0,0,0,1<<30,0,0,0,0,0,0,Math.max(...list.map(T=>T.id))+1]));
+    return {moov:box('moov',mvhd,...traks),big};
+  };
+  let r=build(0);const hdr=r.big?16:8;
+  r=build(ftyp.length+r.moov.length+hdr);
+  const mh=r.big?cat([U([1]),te.encode('mdat'),(()=>{const a=new Uint8Array(8);new DataView(a.buffer).setBigUint64(0,BigInt(mdatLen+16));return a})()]):cat([U([mdatLen+8]),te.encode('mdat')]);
+  const parts=[ftyp,r.moov,mh];let a=null;
+  for(const c of all){if(a&&a.e===c.off)a.e+=c.size;else{if(a)parts.push(blob.slice(a.s,a.e));a={s:c.off,e:c.off+c.size}}}
+  if(a)parts.push(blob.slice(a.s,a.e));
+  return new Blob(parts,{type:'video/mp4'});
+}
 /* espelha um MP4 sem recodificar: inverte a matriz de exibição (tkhd) da faixa de vídeo */
 async function mirrorMp4(blob){
   const buf=new Uint8Array(await blob.arrayBuffer()),dv=new DataView(buf.buffer);
@@ -439,7 +536,10 @@ async function recDone(){
   rb.classList.remove('on');rd.classList.remove('on','pz');$('#flip').disabled=false;
   const type=(rec&&rec.mimeType)||(chunks[0]&&chunks[0].type)||'video/webm';
   take=new Blob(chunks,{type:type.split(';')[0]});chunks=[];
-  if(recFlip&&/mp4/.test(take.type)){try{take=await mirrorMp4(take)}catch(e){}}
+  if(/mp4/.test(take.type)){
+    let out=null;try{out=await remuxMp4(take,recFlip)}catch(e){out=null}
+    if(out)take=out;else if(recFlip){try{take=await mirrorMp4(take)}catch(e){}}
+  }
   if(takeUrl)URL.revokeObjectURL(takeUrl);
   takeUrl=URL.createObjectURL(take);
   rvv.src=takeUrl;
